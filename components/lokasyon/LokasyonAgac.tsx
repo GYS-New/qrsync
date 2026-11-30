@@ -85,13 +85,15 @@ function LokasyonNode({
         style={{
           display: 'flex', alignItems: 'center', gap: 8,
           padding: '9px 12px', borderRadius: 5,
-          background: isRoot ? '#f9fafb' : '#fff',
-          border: '1px solid #f3f4f6',
+          // Pasif lokasyonlar acik turuncu (#fff7ed) — satirda ayirt etmek icin.
+          // Aktif root'lar gri-beyaz, aktif leaf'ler beyaz, pasif her ikisi de turuncu.
+          background: !lok.aktif ? '#fff7ed' : (isRoot ? '#f9fafb' : '#fff'),
+          border: !lok.aktif ? '1px solid #fed7aa' : '1px solid #f3f4f6',
           marginBottom: 4,
           transition: 'all 0.12s',
         }}
-        onMouseEnter={e => e.currentTarget.style.borderColor = '#e5e7eb'}
-        onMouseLeave={e => e.currentTarget.style.borderColor = '#f3f4f6'}
+        onMouseEnter={e => e.currentTarget.style.borderColor = !lok.aktif ? '#fdba74' : '#e5e7eb'}
+        onMouseLeave={e => e.currentTarget.style.borderColor = !lok.aktif ? '#fed7aa' : '#f3f4f6'}
       >
         {/* Expand/Collapse */}
         <button
