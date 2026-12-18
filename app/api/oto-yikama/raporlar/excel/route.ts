@@ -77,6 +77,10 @@ export async function GET(req: NextRequest) {
   // Veriyi raporlar API'sındaki mantığa benzer şekilde topla
   // Onay bekleyen dahil (3 kategori: Planli / Plansiz / Ekstra); Toplam Yikama
   // hepsini icerir. Hedef zaten ekstra=false ile filtreli.
+  //
+  // 30+ gun eski kayitlar oto_yikama_arsiv tablosundan okunur (canli metadata
+  // oto_yikama_arsivle() RPC'si ile silinmistir). Iki kaynak ayni data sekli
+  // ile birlestirilir.
   let metaQ = admin
     .from('oto_yikama_gorev_metadata')
     .select('gorev_id, arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu, km, notlar')
@@ -85,24 +89,42 @@ export async function GET(req: NextRequest) {
   if (plaka) metaQ = metaQ.eq('plaka_snapshot', plaka)
   if (tip === 'ekstra') metaQ = metaQ.eq('ekstra', true)
   if (tip === 'planli') metaQ = metaQ.eq('ekstra', false)
-  const { data: metaRows } = await metaQ
-  const gorevIds = (metaRows ?? []).map(m => m.gorev_id)
+  const { data: metaRowsRaw } = await metaQ
+  const metaRows = metaRowsRaw ?? []
 
-  let rows: any[] = []
+  let arsivQ = admin
+    .from('oto_yikama_arsiv')
+    .select(`
+      gorev_id, firma_id, durum, baslatilma_tarihi, tamamlanma_tarihi,
+      tamamlanma_suresi_saniye, lokasyon_id, islemi_yapan_id,
+      arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu, km, notlar
+    `)
+    .eq('firma_id', firmaId)
+    .eq('durum', 'TAMAMLANDI')
+    .gte('hedef_tarih', baslangic)
+    .lte('hedef_tarih', bitis)
+  if (plaka) arsivQ = arsivQ.eq('plaka_snapshot', plaka)
+  if (tip === 'ekstra') arsivQ = arsivQ.eq('ekstra', true)
+  if (tip === 'planli') arsivQ = arsivQ.eq('ekstra', false)
+  if (personelId) arsivQ = arsivQ.eq('islemi_yapan_id', personelId)
+  const { data: arsivRowsRaw } = await arsivQ
+  const arsivRows = arsivRowsRaw ?? []
+
+  const gorevIds = metaRows.map(m => m.gorev_id)
+
+  const gorevlerAll: any[] = []
   if (gorevIds.length > 0) {
     // Web raporu ile birebir uyum: SADECE TAMAMLANDI gorevler. Onceden filtre
     // yoktu ve KPI'lar 841 gibi TAMAMLANDI-olmayan durumları da sayıyordu →
     // Web (519) ile Excel (841) tutarsizligi.
     // .in('id', N-UUIDs) URL'yi sisirir; 500+ UUID Cloudflare 8KB HTTP
     // request-line limitini asar. 100'luk chunk (100 UUID ~3.7KB — guvenli marj).
-    const gorevlerAll: any[] = []
     const CHUNK = 100
     for (let i = 0; i < gorevIds.length; i += CHUNK) {
       const slice = gorevIds.slice(i, i + CHUNK)
       let gQ = admin
         .from('gorevler')
-        .select(`id, durum, baslatilma_tarihi, tamamlanma_tarihi, tamamlanma_suresi_saniye, lokasyon_id, islemi_yapan_id,
-          lokasyon:lokasyon_id (tanim, parent_id, ust:parent_id (tanim))`)
+        .select(`id, durum, baslatilma_tarihi, tamamlanma_tarihi, tamamlanma_suresi_saniye, lokasyon_id, islemi_yapan_id`)
         .in('id', slice)
         .eq('firma_id', firmaId)
         .eq('durum', 'TAMAMLANDI')
@@ -110,68 +132,119 @@ export async function GET(req: NextRequest) {
       const { data } = await gQ
       if (data && data.length > 0) gorevlerAll.push(...data)
     }
-    const gorevler = gorevlerAll
-    const gMap = new Map(gorevler.map((g: any) => [g.id, g]))
+  }
+  const gMap = new Map(gorevlerAll.map((g: any) => [g.id, g]))
 
-    // Tanımsız plaka (arac_id NULL) kayıtlarda .in('id', [null, ...]) PostgREST
-    // syntax error verir → araclar sorgusu boş, departman/kullanıcı '—' olur.
-    const aracIds = [...new Set((metaRows ?? []).map(m => m.arac_id).filter((x): x is string => !!x))]
-    const userIds = [...new Set((gorevler ?? []).map((g: any) => g.islemi_yapan_id).filter(Boolean))]
-    const [aRes, uRes] = await Promise.all([
-      aracIds.length > 0 ? admin.from('araclar').select('id, plaka, departman, kullanici_adi_soyadi, yikama_gunleri').in('id', aracIds) : Promise.resolve({ data: [] as any[] }),
-      userIds.length > 0 ? admin.from('users').select('id, isim_soyisim').in('id', userIds) : Promise.resolve({ data: [] as any[] }),
-    ])
-    const aMap = new Map((aRes.data ?? []).map((a: any) => [a.id, a]))
-    const uMap = new Map((uRes.data ?? []).map((u: any) => [u.id, u.isim_soyisim ?? '—']))
+  // Lookup tablolari — iki kaynak icin ortak
+  const aracIdsSet = new Set<string>()
+  for (const m of metaRows) if (m.arac_id) aracIdsSet.add(m.arac_id)
+  for (const a of arsivRows) if (a.arac_id) aracIdsSet.add(a.arac_id)
+  const aracIds = [...aracIdsSet]
 
-    rows = (metaRows ?? [])
-      .filter(m => gMap.has(m.gorev_id))
-      .map(m => {
-        const g: any = gMap.get(m.gorev_id)
-        const a: any = aMap.get(m.arac_id)
-        // Sistem zaten Oto Yikama — ust ibaresi gereksiz.
-        const lok = g.lokasyon?.tanim ?? null
-        const sure = g.tamamlanma_suresi_saniye && g.tamamlanma_suresi_saniye > 0
-          ? g.tamamlanma_suresi_saniye
-          : (g.baslatilma_tarihi && g.tamamlanma_tarihi
-            ? Math.max(0, Math.floor((new Date(g.tamamlanma_tarihi).getTime() - new Date(g.baslatilma_tarihi).getTime()) / 1000))
-            : 0)
-        return {
-          plaka: m.plaka_snapshot,
-          departman: a?.departman ?? '',
-          yikama_gunleri: Array.isArray(a?.yikama_gunleri) ? a.yikama_gunleri : [],
-          arac_sahibi: a?.kullanici_adi_soyadi ?? '',
-          personel_id: g.islemi_yapan_id,
-          personel: g.islemi_yapan_id ? (uMap.get(g.islemi_yapan_id) ?? '—') : '—',
-          lokasyon: lok ?? '',
-          hedef_tarih: m.hedef_tarih,
-          baslatilma_tarihi: g.baslatilma_tarihi,
-          tamamlanma_tarihi: g.tamamlanma_tarihi,
-          tamamlanma_suresi_saniye: sure,
-          ekstra: !!(m as any).ekstra,
-          onay_durumu: (m as any).onay_durumu as string | undefined,
-          tip: ((m as any).onay_durumu === 'ONAY_BEKLIYOR' || (m as any).onay_durumu === 'ONAYLANDI')
-            ? 'Kayıtsız'
-            : ((m as any).ekstra ? 'Plansız' : 'Planlı'),
-          durum: g.durum as string,
-          km: (m as any).km ?? null,
-          notlar: (m as any).notlar ?? null,
-        }
-      })
-      .sort((a, b) => (b.tamamlanma_tarihi ?? '').localeCompare(a.tamamlanma_tarihi ?? ''))
+  const userIdsSet = new Set<string>()
+  for (const g of gorevlerAll) if (g.islemi_yapan_id) userIdsSet.add(g.islemi_yapan_id)
+  for (const a of arsivRows) if (a.islemi_yapan_id) userIdsSet.add(a.islemi_yapan_id)
+  const userIds = [...userIdsSet]
+
+  const lokIdsSet = new Set<string>()
+  for (const g of gorevlerAll) if (g.lokasyon_id) lokIdsSet.add(g.lokasyon_id)
+  for (const a of arsivRows) if (a.lokasyon_id) lokIdsSet.add(a.lokasyon_id)
+  const lokIds = [...lokIdsSet]
+
+  const [aRes, uRes, lRes] = await Promise.all([
+    aracIds.length > 0 ? admin.from('araclar').select('id, plaka, departman, kullanici_adi_soyadi, yikama_gunleri').in('id', aracIds) : Promise.resolve({ data: [] as any[] }),
+    userIds.length > 0 ? admin.from('users').select('id, isim_soyisim').in('id', userIds) : Promise.resolve({ data: [] as any[] }),
+    lokIds.length > 0 ? admin.from('lokasyonlar').select('id, tanim').in('id', lokIds) : Promise.resolve({ data: [] as any[] }),
+  ])
+  const aMap = new Map((aRes.data ?? []).map((a: any) => [a.id, a]))
+  const uMap = new Map((uRes.data ?? []).map((u: any) => [u.id, u.isim_soyisim ?? '—']))
+  const lMap = new Map((lRes.data ?? []).map((l: any) => [l.id, l.tanim]))
+
+  function hesaplaSure(baslatilma: string | null, tamamlanma: string | null, mevcut: number | null): number {
+    if (mevcut && mevcut > 0) return mevcut
+    if (baslatilma && tamamlanma) {
+      return Math.max(0, Math.floor((new Date(tamamlanma).getTime() - new Date(baslatilma).getTime()) / 1000))
+    }
+    return 0
   }
 
+  function tipHesapla(ekstra: boolean, onayDurumu: string | undefined): 'Planlı' | 'Plansız' | 'Kayıtsız' {
+    if (onayDurumu === 'ONAY_BEKLIYOR' || onayDurumu === 'ONAYLANDI') return 'Kayıtsız'
+    return ekstra ? 'Plansız' : 'Planlı'
+  }
+
+  const canliRows = metaRows
+    .filter(m => gMap.has(m.gorev_id))
+    .map(m => {
+      const g: any = gMap.get(m.gorev_id)
+      const a: any = aMap.get(m.arac_id as string)
+      return {
+        plaka: m.plaka_snapshot,
+        departman: a?.departman ?? '',
+        yikama_gunleri: Array.isArray(a?.yikama_gunleri) ? a.yikama_gunleri : [],
+        arac_sahibi: a?.kullanici_adi_soyadi ?? '',
+        personel_id: g.islemi_yapan_id,
+        personel: g.islemi_yapan_id ? (uMap.get(g.islemi_yapan_id) ?? '—') : '—',
+        lokasyon: (g.lokasyon_id ? lMap.get(g.lokasyon_id) : null) ?? '',
+        hedef_tarih: m.hedef_tarih,
+        baslatilma_tarihi: g.baslatilma_tarihi,
+        tamamlanma_tarihi: g.tamamlanma_tarihi,
+        tamamlanma_suresi_saniye: hesaplaSure(g.baslatilma_tarihi, g.tamamlanma_tarihi, g.tamamlanma_suresi_saniye),
+        ekstra: !!(m as any).ekstra,
+        onay_durumu: (m as any).onay_durumu as string | undefined,
+        tip: tipHesapla(!!(m as any).ekstra, (m as any).onay_durumu),
+        durum: g.durum as string,
+        km: (m as any).km ?? null,
+        notlar: (m as any).notlar ?? null,
+      }
+    })
+
+  const arsivRowsOut = arsivRows.map((r: any) => {
+    const a: any = aMap.get(r.arac_id as string)
+    return {
+      plaka: r.plaka_snapshot,
+      departman: a?.departman ?? '',
+      yikama_gunleri: Array.isArray(a?.yikama_gunleri) ? a.yikama_gunleri : [],
+      arac_sahibi: a?.kullanici_adi_soyadi ?? '',
+      personel_id: r.islemi_yapan_id,
+      personel: r.islemi_yapan_id ? (uMap.get(r.islemi_yapan_id) ?? '—') : '—',
+      lokasyon: (r.lokasyon_id ? lMap.get(r.lokasyon_id) : null) ?? '',
+      hedef_tarih: r.hedef_tarih,
+      baslatilma_tarihi: r.baslatilma_tarihi,
+      tamamlanma_tarihi: r.tamamlanma_tarihi,
+      tamamlanma_suresi_saniye: hesaplaSure(r.baslatilma_tarihi, r.tamamlanma_tarihi, r.tamamlanma_suresi_saniye),
+      ekstra: !!r.ekstra,
+      onay_durumu: (r.onay_durumu as string | undefined) ?? undefined,
+      tip: tipHesapla(!!r.ekstra, r.onay_durumu as string | undefined),
+      durum: r.durum as string,
+      km: r.km ?? null,
+      notlar: r.notlar ?? null,
+    }
+  })
+
+  const rows: any[] = [...canliRows, ...arsivRowsOut]
+    .sort((a, b) => (b.tamamlanma_tarihi ?? '').localeCompare(a.tamamlanma_tarihi ?? ''))
+
   // Hedef: aralikta planlanan (ekstra=false) toplam gorev sayisi — durumdan bagimsiz
-  let hedefQ = admin
+  // Iki kaynak toplami: canli metadata + arsiv.
+  let hedefLiveQ = admin
     .from('oto_yikama_gorev_metadata')
     .select('gorev_id, arac:arac_id!inner(firma_id)', { count: 'exact', head: true })
     .eq('ekstra', false)
     .gte('hedef_tarih', baslangic)
     .lte('hedef_tarih', bitis)
     .eq('arac.firma_id', firmaId)
-  if (plaka) hedefQ = hedefQ.eq('plaka_snapshot', plaka)
-  const { count: hedefCount } = await hedefQ
-  const hedef = hedefCount ?? 0
+  if (plaka) hedefLiveQ = hedefLiveQ.eq('plaka_snapshot', plaka)
+  let hedefArsivQ = admin
+    .from('oto_yikama_arsiv')
+    .select('gorev_id', { count: 'exact', head: true })
+    .eq('ekstra', false)
+    .eq('firma_id', firmaId)
+    .gte('hedef_tarih', baslangic)
+    .lte('hedef_tarih', bitis)
+  if (plaka) hedefArsivQ = hedefArsivQ.eq('plaka_snapshot', plaka)
+  const [hedefLiveRes, hedefArsivRes] = await Promise.all([hedefLiveQ, hedefArsivQ])
+  const hedef = (hedefLiveRes.count ?? 0) + (hedefArsivRes.count ?? 0)
 
   // Agregasyonlar — 3 kategori:
   //   Planli   = ekstra=false

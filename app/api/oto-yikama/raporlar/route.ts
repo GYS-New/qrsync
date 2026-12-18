@@ -55,24 +55,33 @@ export async function GET(req: NextRequest) {
   const lokasyonId = sp.get('lokasyon_id') || null
   const tip = sp.get('tip') || ''
 
-  // 1) Hedef: aralikta planlanan (ekstra=false) toplam gorev sayisi — durumdan
-  //    bagimsiz. Metadata'da firma_id yok, araclar embed ile filtreleniyor.
-  //    personel/lokasyon/tip filter'lari hedefi bozmasin — sadece plaka uygulanir.
-  //    Erken return'lerde de dogru hedef donsun diye en basa cekildi.
-  let hedefQ = admin
+  // 1) HEDEF — aralikta planlanan (ekstra=false) toplam gorev sayisi, durumdan
+  // bagimsiz. Iki kaynak toplami: canli metadata + arsiv (30+ gun eski kayitlar
+  // oto_yikama_arsivle() RPC'si ile ayri tabloya tasinir). personel/lokasyon/tip
+  // filter'lari hedefi bozmasin — sadece plaka uygulanir.
+  let hedefLiveQ = admin
     .from('oto_yikama_gorev_metadata')
     .select('gorev_id, arac:arac_id!inner(firma_id)', { count: 'exact', head: true })
     .eq('ekstra', false)
     .gte('hedef_tarih', baslangic)
     .lte('hedef_tarih', bitis)
     .eq('arac.firma_id', firmaId)
-  if (plaka) hedefQ = hedefQ.eq('plaka_snapshot', plaka)
-  const { count: hedefCount } = await hedefQ
-  const hedef = hedefCount ?? 0
+  if (plaka) hedefLiveQ = hedefLiveQ.eq('plaka_snapshot', plaka)
+  let hedefArsivQ = admin
+    .from('oto_yikama_arsiv')
+    .select('gorev_id', { count: 'exact', head: true })
+    .eq('ekstra', false)
+    .eq('firma_id', firmaId)
+    .gte('hedef_tarih', baslangic)
+    .lte('hedef_tarih', bitis)
+  if (plaka) hedefArsivQ = hedefArsivQ.eq('plaka_snapshot', plaka)
+  const [hedefLiveRes, hedefArsivRes] = await Promise.all([hedefLiveQ, hedefArsivQ])
+  const hedef = (hedefLiveRes.count ?? 0) + (hedefArsivRes.count ?? 0)
 
-  // 2) Metadata: tarih aralığında kayıtlar (onay bekleyen dahil — 'Ekstra'
-  // kategorisi olarak Toplam Yıkama'ya girer; Hedef zaten ekstra=false ile
-  // filtrelenmis oldugu icin bekleyenler hedefe girmez).
+  // 2a) CANLI metadata (son ~30 gun). RPC gun esigini `(TR bugun)-30g` olarak
+  // aldigi icin baslangic bu esikten yeniyse canli sorgu bos donmez; eski
+  // tarihlerde arsiv devreye girer. Aradaki gun 0 cakisma var cunku arsiv
+  // satiri metadata'dan silinir.
   let metaQ = admin
     .from('oto_yikama_gorev_metadata')
     .select('gorev_id, arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu')
@@ -81,21 +90,43 @@ export async function GET(req: NextRequest) {
   if (plaka) metaQ = metaQ.eq('plaka_snapshot', plaka)
   if (tip === 'ekstra') metaQ = metaQ.eq('ekstra', true)
   if (tip === 'planli') metaQ = metaQ.eq('ekstra', false)
-
-  const { data: metaRows, error: metaErr } = await metaQ
+  const { data: metaRowsRaw, error: metaErr } = await metaQ
   if (metaErr) return NextResponse.json({ ok: false, error: metaErr.message }, { status: 500 })
-  if (!metaRows || metaRows.length === 0) {
+  const metaRows = metaRowsRaw ?? []
+
+  // 2b) ARSIV — canli metadata disinda aralikta kalan yikama kayitlari.
+  // Gorevler tablosu + metadata birlesimi tek satirda; firma_id/durum dogrudan
+  // kolon oldugu icin ekstra embed gerekmez.
+  let arsivQ = admin
+    .from('oto_yikama_arsiv')
+    .select(`
+      gorev_id, firma_id, durum, baslatilma_tarihi, tamamlanma_tarihi,
+      tamamlanma_suresi_saniye, lokasyon_id, islemi_yapan_id,
+      arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu
+    `)
+    .eq('firma_id', firmaId)
+    .eq('durum', 'TAMAMLANDI')
+    .gte('hedef_tarih', baslangic)
+    .lte('hedef_tarih', bitis)
+  if (plaka) arsivQ = arsivQ.eq('plaka_snapshot', plaka)
+  if (tip === 'ekstra') arsivQ = arsivQ.eq('ekstra', true)
+  if (tip === 'planli') arsivQ = arsivQ.eq('ekstra', false)
+  if (lokasyonId) arsivQ = arsivQ.eq('lokasyon_id', lokasyonId)
+  if (personelId) arsivQ = arsivQ.eq('islemi_yapan_id', personelId)
+  const { data: arsivRowsRaw, error: arsivErr } = await arsivQ
+  if (arsivErr) return NextResponse.json({ ok: false, error: arsivErr.message }, { status: 500 })
+  const arsivRows = arsivRowsRaw ?? []
+
+  if (metaRows.length === 0 && arsivRows.length === 0) {
     return NextResponse.json({ ok: true, baslangic, bitis, data: [], agg: emptyAgg(hedef) })
   }
 
+  // 3) CANLI gorevler — sadece TAMAMLANDI + firma. Cloudflare 8KB HTTP
+  // request-line limiti nedeniyle 100'luk chunk. Arsiv satirlari zaten
+  // gorev bilgilerini tasidigi icin burada canliyi cekiyoruz.
   const gorevIds = metaRows.map(m => m.gorev_id)
-
-  // 3) Gorevler — sadece TAMAMLANDI olanlar + firma filtresi
-  // .in('id', N-UUIDs) URL'yi sisirir; 500+ UUID ~18KB olur, Cloudflare 8KB
-  // HTTP request-line limitini asar. Supabase 'TypeError: fetch failed' doner,
-  // sayfa BOS gelir. 100'luk chunk (100 UUID ~3.7KB — guvenli marj).
   const gorevlerAll: any[] = []
-  {
+  if (gorevIds.length > 0) {
     const CHUNK = 100
     for (let i = 0; i < gorevIds.length; i += CHUNK) {
       const slice = gorevIds.slice(i, i + CHUNK)
@@ -103,8 +134,7 @@ export async function GET(req: NextRequest) {
         .from('gorevler')
         .select(`
           id, durum, baslatilma_tarihi, tamamlanma_tarihi, tamamlanma_suresi_saniye,
-          olusturma_tarihi, lokasyon_id, islemi_yapan_id,
-          lokasyon:lokasyon_id (id, tanim, parent_id, ust:parent_id (tanim))
+          olusturma_tarihi, lokasyon_id, islemi_yapan_id
         `)
         .in('id', slice)
         .eq('firma_id', firmaId)
@@ -116,45 +146,55 @@ export async function GET(req: NextRequest) {
       if (data && data.length > 0) gorevlerAll.push(...data)
     }
   }
-  const gorevler = gorevlerAll
-  if (gorevler.length === 0) {
-    return NextResponse.json({ ok: true, baslangic, bitis, data: [], agg: emptyAgg(hedef) })
-  }
+  const gMap = new Map((gorevlerAll as any[]).map((g: any) => [g.id, g]))
 
-  const gMap = new Map((gorevler as any[]).map((g: any) => [g.id, g]))
+  // 4) Lookup tablolari (araclar + users + lokasyonlar) — iki kaynak icin ortak
+  const aracIdsSet = new Set<string>()
+  for (const m of metaRows) if (m.arac_id) aracIdsSet.add(m.arac_id)
+  for (const a of arsivRows) if (a.arac_id) aracIdsSet.add(a.arac_id)
+  const aracIds = [...aracIdsSet]
 
-  // 3) Araçlar + kullanıcılar. Tanımsız plaka (onay bekleyen) kayıtlarda
-  // arac_id NULL — .in('id', [null, ...uuids]) PostgREST syntax error verir,
-  // araclar sorgusu boş döner, departman/kullanıcı kolonları '—' olur.
-  const aracIds = [...new Set(metaRows.map(m => m.arac_id).filter((x): x is string => !!x))]
-  const kullaniciIds = [...new Set((gorevler as any[]).map(g => g.islemi_yapan_id).filter(Boolean))]
+  const userIdsSet = new Set<string>()
+  for (const g of gorevlerAll) if (g.islemi_yapan_id) userIdsSet.add(g.islemi_yapan_id)
+  for (const a of arsivRows) if (a.islemi_yapan_id) userIdsSet.add(a.islemi_yapan_id)
+  const kullaniciIds = [...userIdsSet]
 
-  const [aracRes, userRes] = await Promise.all([
+  const lokIdsSet = new Set<string>()
+  for (const g of gorevlerAll) if (g.lokasyon_id) lokIdsSet.add(g.lokasyon_id)
+  for (const a of arsivRows) if (a.lokasyon_id) lokIdsSet.add(a.lokasyon_id)
+  const lokIds = [...lokIdsSet]
+
+  const [aracRes, userRes, lokRes] = await Promise.all([
     aracIds.length > 0
       ? admin.from('araclar').select('id, plaka, departman, kullanici_adi_soyadi, yikama_gunleri').in('id', aracIds)
       : Promise.resolve({ data: [] as any[] }),
     kullaniciIds.length > 0
       ? admin.from('users').select('id, isim_soyisim').in('id', kullaniciIds)
       : Promise.resolve({ data: [] as any[] }),
+    lokIds.length > 0
+      ? admin.from('lokasyonlar').select('id, tanim').in('id', lokIds)
+      : Promise.resolve({ data: [] as any[] }),
   ])
   const aracMap = new Map((aracRes.data ?? []).map((a: any) => [a.id, a]))
   const userMap = new Map((userRes.data ?? []).map((u: any) => [u.id, u.isim_soyisim ?? '—']))
+  const lokMap = new Map((lokRes.data ?? []).map((l: any) => [l.id, l.tanim]))
 
-  // 4) Birleştir
-  const data = metaRows
+  function hesaplaSure(baslatilma: string | null, tamamlanma: string | null, mevcut: number | null): number {
+    if (mevcut && mevcut > 0) return mevcut
+    if (baslatilma && tamamlanma) {
+      return Math.max(0, Math.floor((new Date(tamamlanma).getTime() - new Date(baslatilma).getTime()) / 1000))
+    }
+    return 0
+  }
+
+  // 5) CANLI + ARSIV birlestir — ayni data sekli
+  const canliData = metaRows
     .filter(m => gMap.has(m.gorev_id))
     .map(m => {
       const g: any = gMap.get(m.gorev_id)
-      const a: any = aracMap.get(m.arac_id)
-      // Sistem zaten Oto Yikama — ust ibaresi (ARAC YIKAMA) gereksiz.
-      const lok = g.lokasyon?.tanim ?? null
-      const lokasyonTam = lok ?? '—'
+      const a: any = aracMap.get(m.arac_id as string)
+      const lokasyonTam = (g.lokasyon_id ? lokMap.get(g.lokasyon_id) : null) ?? '—'
       const personelAd = g.islemi_yapan_id ? (userMap.get(g.islemi_yapan_id) ?? '—') : '—'
-      const sure = g.tamamlanma_suresi_saniye && g.tamamlanma_suresi_saniye > 0
-        ? g.tamamlanma_suresi_saniye
-        : (g.baslatilma_tarihi && g.tamamlanma_tarihi
-          ? Math.max(0, Math.floor((new Date(g.tamamlanma_tarihi).getTime() - new Date(g.baslatilma_tarihi).getTime()) / 1000))
-          : 0)
       return {
         gorev_id: m.gorev_id,
         plaka: m.plaka_snapshot,
@@ -169,12 +209,42 @@ export async function GET(req: NextRequest) {
         hedef_tarih: m.hedef_tarih,
         baslatilma_tarihi: g.baslatilma_tarihi,
         tamamlanma_tarihi: g.tamamlanma_tarihi,
-        tamamlanma_suresi_saniye: sure,
+        tamamlanma_suresi_saniye: hesaplaSure(g.baslatilma_tarihi, g.tamamlanma_tarihi, g.tamamlanma_suresi_saniye),
         ekstra: !!(m as any).ekstra,
         onay_durumu: (m as any).onay_durumu as string | undefined,
       }
     })
+
+  const arsivData = arsivRows.map((r: any) => {
+    const a: any = aracMap.get(r.arac_id as string)
+    const lokasyonTam = (r.lokasyon_id ? lokMap.get(r.lokasyon_id) : null) ?? '—'
+    const personelAd = r.islemi_yapan_id ? (userMap.get(r.islemi_yapan_id) ?? '—') : '—'
+    return {
+      gorev_id: r.gorev_id,
+      plaka: r.plaka_snapshot,
+      departman: a?.departman ?? null,
+      arac_sahibi: a?.kullanici_adi_soyadi ?? null,
+      yikama_gunleri: Array.isArray(a?.yikama_gunleri) ? a.yikama_gunleri : [],
+      personel: personelAd,
+      personel_id: r.islemi_yapan_id ?? null,
+      lokasyon: lokasyonTam,
+      lokasyon_id: r.lokasyon_id ?? null,
+      ust_lokasyon: null,
+      hedef_tarih: r.hedef_tarih,
+      baslatilma_tarihi: r.baslatilma_tarihi,
+      tamamlanma_tarihi: r.tamamlanma_tarihi,
+      tamamlanma_suresi_saniye: hesaplaSure(r.baslatilma_tarihi, r.tamamlanma_tarihi, r.tamamlanma_suresi_saniye),
+      ekstra: !!r.ekstra,
+      onay_durumu: (r.onay_durumu as string | undefined) ?? undefined,
+    }
+  })
+
+  const data = [...canliData, ...arsivData]
     .sort((a, b) => (b.tamamlanma_tarihi ?? '').localeCompare(a.tamamlanma_tarihi ?? ''))
+
+  if (data.length === 0) {
+    return NextResponse.json({ ok: true, baslangic, bitis, data: [], agg: emptyAgg(hedef) })
+  }
 
   // 6) Agregasyonlar — hedef en basta hesaplandi
   // Kural: 3 kategori — Planli / Plansiz / Ekstra
@@ -212,7 +282,10 @@ export async function GET(req: NextRequest) {
     personeller: kullaniciIds
       .map(id => ({ id, ad: userMap.get(id) ?? '—' }))
       .sort((a, b) => a.ad.localeCompare(b.ad, 'tr')),
-    plakalar: [...new Set(metaRows.map(m => m.plaka_snapshot).filter(Boolean))]
+    plakalar: [...new Set([
+      ...metaRows.map(m => m.plaka_snapshot),
+      ...arsivRows.map((r: any) => r.plaka_snapshot as string),
+    ].filter(Boolean))]
       .sort((a, b) => a.localeCompare(b, 'tr')),
   }
 
