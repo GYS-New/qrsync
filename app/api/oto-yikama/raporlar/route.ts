@@ -17,6 +17,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient, createAdminClient } from '@/lib/supabase/server'
 import { getFirmaModulDurumu } from '@/lib/firmalar/modulDurumu'
+import { fetchAll } from '@/lib/supabase/fetchAll'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -78,44 +79,42 @@ export async function GET(req: NextRequest) {
   const [hedefLiveRes, hedefArsivRes] = await Promise.all([hedefLiveQ, hedefArsivQ])
   const hedef = (hedefLiveRes.count ?? 0) + (hedefArsivRes.count ?? 0)
 
-  // 2a) CANLI metadata (son ~30 gun). RPC gun esigini `(TR bugun)-30g` olarak
-  // aldigi icin baslangic bu esikten yeniyse canli sorgu bos donmez; eski
-  // tarihlerde arsiv devreye girer. Aradaki gun 0 cakisma var cunku arsiv
-  // satiri metadata'dan silinir.
-  let metaQ = admin
-    .from('oto_yikama_gorev_metadata')
-    .select('gorev_id, arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu')
-    .gte('hedef_tarih', baslangic)
-    .lte('hedef_tarih', bitis)
-  if (plaka) metaQ = metaQ.eq('plaka_snapshot', plaka)
-  if (tip === 'ekstra') metaQ = metaQ.eq('ekstra', true)
-  if (tip === 'planli') metaQ = metaQ.eq('ekstra', false)
-  const { data: metaRowsRaw, error: metaErr } = await metaQ
-  if (metaErr) return NextResponse.json({ ok: false, error: metaErr.message }, { status: 500 })
-  const metaRows = metaRowsRaw ?? []
+  // 2a) CANLI metadata (son ~30 gun). PostgREST max_rows=1000 oldugu icin
+  // fetchAll ile paginate — uzun araliklarda sayfa KPI'lari eksiliyordu.
+  const metaRows = await fetchAll<any>(() => {
+    let q = admin
+      .from('oto_yikama_gorev_metadata')
+      .select('gorev_id, arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu')
+      .gte('hedef_tarih', baslangic)
+      .lte('hedef_tarih', bitis)
+    if (plaka) q = q.eq('plaka_snapshot', plaka)
+    if (tip === 'ekstra') q = q.eq('ekstra', true)
+    if (tip === 'planli') q = q.eq('ekstra', false)
+    return q
+  })
 
   // 2b) ARSIV — canli metadata disinda aralikta kalan yikama kayitlari.
   // Gorevler tablosu + metadata birlesimi tek satirda; firma_id/durum dogrudan
-  // kolon oldugu icin ekstra embed gerekmez.
-  let arsivQ = admin
-    .from('oto_yikama_arsiv')
-    .select(`
-      gorev_id, firma_id, durum, baslatilma_tarihi, tamamlanma_tarihi,
-      tamamlanma_suresi_saniye, lokasyon_id, islemi_yapan_id,
-      arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu
-    `)
-    .eq('firma_id', firmaId)
-    .eq('durum', 'TAMAMLANDI')
-    .gte('hedef_tarih', baslangic)
-    .lte('hedef_tarih', bitis)
-  if (plaka) arsivQ = arsivQ.eq('plaka_snapshot', plaka)
-  if (tip === 'ekstra') arsivQ = arsivQ.eq('ekstra', true)
-  if (tip === 'planli') arsivQ = arsivQ.eq('ekstra', false)
-  if (lokasyonId) arsivQ = arsivQ.eq('lokasyon_id', lokasyonId)
-  if (personelId) arsivQ = arsivQ.eq('islemi_yapan_id', personelId)
-  const { data: arsivRowsRaw, error: arsivErr } = await arsivQ
-  if (arsivErr) return NextResponse.json({ ok: false, error: arsivErr.message }, { status: 500 })
-  const arsivRows = arsivRowsRaw ?? []
+  // kolon oldugu icin ekstra embed gerekmez. Yine 1000 cap icin fetchAll.
+  const arsivRows = await fetchAll<any>(() => {
+    let q = admin
+      .from('oto_yikama_arsiv')
+      .select(`
+        gorev_id, firma_id, durum, baslatilma_tarihi, tamamlanma_tarihi,
+        tamamlanma_suresi_saniye, lokasyon_id, islemi_yapan_id,
+        arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu
+      `)
+      .eq('firma_id', firmaId)
+      .eq('durum', 'TAMAMLANDI')
+      .gte('hedef_tarih', baslangic)
+      .lte('hedef_tarih', bitis)
+    if (plaka) q = q.eq('plaka_snapshot', plaka)
+    if (tip === 'ekstra') q = q.eq('ekstra', true)
+    if (tip === 'planli') q = q.eq('ekstra', false)
+    if (lokasyonId) q = q.eq('lokasyon_id', lokasyonId)
+    if (personelId) q = q.eq('islemi_yapan_id', personelId)
+    return q
+  })
 
   if (metaRows.length === 0 && arsivRows.length === 0) {
     return NextResponse.json({ ok: true, baslangic, bitis, data: [], agg: emptyAgg(hedef) })
@@ -164,20 +163,27 @@ export async function GET(req: NextRequest) {
   for (const a of arsivRows) if (a.lokasyon_id) lokIdsSet.add(a.lokasyon_id)
   const lokIds = [...lokIdsSet]
 
-  const [aracRes, userRes, lokRes] = await Promise.all([
-    aracIds.length > 0
-      ? admin.from('araclar').select('id, plaka, departman, kullanici_adi_soyadi, yikama_gunleri').in('id', aracIds)
-      : Promise.resolve({ data: [] as any[] }),
-    kullaniciIds.length > 0
-      ? admin.from('users').select('id, isim_soyisim').in('id', kullaniciIds)
-      : Promise.resolve({ data: [] as any[] }),
-    lokIds.length > 0
-      ? admin.from('lokasyonlar').select('id, tanim').in('id', lokIds)
-      : Promise.resolve({ data: [] as any[] }),
+  // .in('id', [...]) UUID'leri URL query string'ine gider; Cloudflare 8KB
+  // HTTP request-line limitini asmamak icin 150'lik chunk (150 UUID ~5.5KB).
+  async function fetchInChunks<T>(table: string, cols: string, ids: string[], chunk = 150): Promise<T[]> {
+    if (ids.length === 0) return []
+    const out: T[] = []
+    for (let i = 0; i < ids.length; i += chunk) {
+      const slice = ids.slice(i, i + chunk)
+      const { data, error } = await admin.from(table).select(cols).in('id', slice)
+      if (error) throw new Error(`${table} lookup: ${error.message}`)
+      if (data && data.length) out.push(...(data as any[]))
+    }
+    return out
+  }
+  const [aracData, userData, lokData] = await Promise.all([
+    fetchInChunks<any>('araclar', 'id, plaka, departman, kullanici_adi_soyadi, yikama_gunleri', aracIds),
+    fetchInChunks<any>('users', 'id, isim_soyisim', kullaniciIds),
+    fetchInChunks<any>('lokasyonlar', 'id, tanim', lokIds),
   ])
-  const aracMap = new Map((aracRes.data ?? []).map((a: any) => [a.id, a]))
-  const userMap = new Map((userRes.data ?? []).map((u: any) => [u.id, u.isim_soyisim ?? '—']))
-  const lokMap = new Map((lokRes.data ?? []).map((l: any) => [l.id, l.tanim]))
+  const aracMap = new Map(aracData.map((a: any) => [a.id, a]))
+  const userMap = new Map(userData.map((u: any) => [u.id, u.isim_soyisim ?? '—']))
+  const lokMap = new Map(lokData.map((l: any) => [l.id, l.tanim]))
 
   function hesaplaSure(baslatilma: string | null, tamamlanma: string | null, mevcut: number | null): number {
     if (mevcut && mevcut > 0) return mevcut

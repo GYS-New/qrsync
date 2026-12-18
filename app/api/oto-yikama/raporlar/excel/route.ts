@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient, createAdminClient } from '@/lib/supabase/server'
 import { getFirmaModulDurumu } from '@/lib/firmalar/modulDurumu'
+import { fetchAll } from '@/lib/supabase/fetchAll'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -81,34 +82,37 @@ export async function GET(req: NextRequest) {
   // 30+ gun eski kayitlar oto_yikama_arsiv tablosundan okunur (canli metadata
   // oto_yikama_arsivle() RPC'si ile silinmistir). Iki kaynak ayni data sekli
   // ile birlestirilir.
-  let metaQ = admin
-    .from('oto_yikama_gorev_metadata')
-    .select('gorev_id, arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu, km, notlar')
-    .gte('hedef_tarih', baslangic)
-    .lte('hedef_tarih', bitis)
-  if (plaka) metaQ = metaQ.eq('plaka_snapshot', plaka)
-  if (tip === 'ekstra') metaQ = metaQ.eq('ekstra', true)
-  if (tip === 'planli') metaQ = metaQ.eq('ekstra', false)
-  const { data: metaRowsRaw } = await metaQ
-  const metaRows = metaRowsRaw ?? []
+  // PostgREST max_rows=1000 oldugu icin iki sorgu da fetchAll ile paginate.
+  const metaRows = await fetchAll<any>(() => {
+    let q = admin
+      .from('oto_yikama_gorev_metadata')
+      .select('gorev_id, arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu, km, notlar')
+      .gte('hedef_tarih', baslangic)
+      .lte('hedef_tarih', bitis)
+    if (plaka) q = q.eq('plaka_snapshot', plaka)
+    if (tip === 'ekstra') q = q.eq('ekstra', true)
+    if (tip === 'planli') q = q.eq('ekstra', false)
+    return q
+  })
 
-  let arsivQ = admin
-    .from('oto_yikama_arsiv')
-    .select(`
-      gorev_id, firma_id, durum, baslatilma_tarihi, tamamlanma_tarihi,
-      tamamlanma_suresi_saniye, lokasyon_id, islemi_yapan_id,
-      arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu, km, notlar
-    `)
-    .eq('firma_id', firmaId)
-    .eq('durum', 'TAMAMLANDI')
-    .gte('hedef_tarih', baslangic)
-    .lte('hedef_tarih', bitis)
-  if (plaka) arsivQ = arsivQ.eq('plaka_snapshot', plaka)
-  if (tip === 'ekstra') arsivQ = arsivQ.eq('ekstra', true)
-  if (tip === 'planli') arsivQ = arsivQ.eq('ekstra', false)
-  if (personelId) arsivQ = arsivQ.eq('islemi_yapan_id', personelId)
-  const { data: arsivRowsRaw } = await arsivQ
-  const arsivRows = arsivRowsRaw ?? []
+  const arsivRows = await fetchAll<any>(() => {
+    let q = admin
+      .from('oto_yikama_arsiv')
+      .select(`
+        gorev_id, firma_id, durum, baslatilma_tarihi, tamamlanma_tarihi,
+        tamamlanma_suresi_saniye, lokasyon_id, islemi_yapan_id,
+        arac_id, plaka_snapshot, hedef_tarih, ekstra, onay_durumu, km, notlar
+      `)
+      .eq('firma_id', firmaId)
+      .eq('durum', 'TAMAMLANDI')
+      .gte('hedef_tarih', baslangic)
+      .lte('hedef_tarih', bitis)
+    if (plaka) q = q.eq('plaka_snapshot', plaka)
+    if (tip === 'ekstra') q = q.eq('ekstra', true)
+    if (tip === 'planli') q = q.eq('ekstra', false)
+    if (personelId) q = q.eq('islemi_yapan_id', personelId)
+    return q
+  })
 
   const gorevIds = metaRows.map(m => m.gorev_id)
 
@@ -151,14 +155,27 @@ export async function GET(req: NextRequest) {
   for (const a of arsivRows) if (a.lokasyon_id) lokIdsSet.add(a.lokasyon_id)
   const lokIds = [...lokIdsSet]
 
-  const [aRes, uRes, lRes] = await Promise.all([
-    aracIds.length > 0 ? admin.from('araclar').select('id, plaka, departman, kullanici_adi_soyadi, yikama_gunleri').in('id', aracIds) : Promise.resolve({ data: [] as any[] }),
-    userIds.length > 0 ? admin.from('users').select('id, isim_soyisim').in('id', userIds) : Promise.resolve({ data: [] as any[] }),
-    lokIds.length > 0 ? admin.from('lokasyonlar').select('id, tanim').in('id', lokIds) : Promise.resolve({ data: [] as any[] }),
+  // .in('id', [...]) UUID'leri URL query string'ine gider; Cloudflare 8KB
+  // HTTP request-line limitini asmamak icin 150'lik chunk (150 UUID ~5.5KB).
+  async function fetchInChunks<T>(table: string, cols: string, ids: string[], chunk = 150): Promise<T[]> {
+    if (ids.length === 0) return []
+    const out: T[] = []
+    for (let i = 0; i < ids.length; i += chunk) {
+      const slice = ids.slice(i, i + chunk)
+      const { data, error } = await admin.from(table).select(cols).in('id', slice)
+      if (error) throw new Error(`${table} lookup: ${error.message}`)
+      if (data && data.length) out.push(...(data as any[]))
+    }
+    return out
+  }
+  const [aData, uData, lData] = await Promise.all([
+    fetchInChunks<any>('araclar', 'id, plaka, departman, kullanici_adi_soyadi, yikama_gunleri', aracIds),
+    fetchInChunks<any>('users', 'id, isim_soyisim', userIds),
+    fetchInChunks<any>('lokasyonlar', 'id, tanim', lokIds),
   ])
-  const aMap = new Map((aRes.data ?? []).map((a: any) => [a.id, a]))
-  const uMap = new Map((uRes.data ?? []).map((u: any) => [u.id, u.isim_soyisim ?? '—']))
-  const lMap = new Map((lRes.data ?? []).map((l: any) => [l.id, l.tanim]))
+  const aMap = new Map(aData.map((a: any) => [a.id, a]))
+  const uMap = new Map(uData.map((u: any) => [u.id, u.isim_soyisim ?? '—']))
+  const lMap = new Map(lData.map((l: any) => [l.id, l.tanim]))
 
   function hesaplaSure(baslatilma: string | null, tamamlanma: string | null, mevcut: number | null): number {
     if (mevcut && mevcut > 0) return mevcut
